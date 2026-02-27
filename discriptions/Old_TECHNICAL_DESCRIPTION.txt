@@ -1,0 +1,203 @@
+================================================================================
+PXRD Fetcher - Functions and Technical Workflow
+================================================================================
+
+OVERVIEW
+--------
+Current app scope has web + pipeline stages:
+
+Stage-1 (page detection):
+- Scan PDFs in `pdfs/`.
+- Detect pages containing one or more PXRD graphs using OpenAI Vision.
+- Save page indices to `pagesWithGraphs.csv`.
+- Export those pages as PDFs to `graphs/`.
+
+Stage-2 (AI graph crop):
+- For each page in `graphs/*.pdf`, use AI to locate each PXRD chart region.
+- Crop every detected graph into separate high-resolution PNG files.
+- Save per-crop JSON metadata and per-PDF manifests to `graph_crops/`.
+
+Redigitization code has been removed from the project.
+It is now reintroduced through web-oriented modules:
+- `digitize_pxrd.py`
+- `pxrd_web_pipeline.py`
+- `web_app.py` (Streamlit UI)
+
+
+CURRENT IMPLEMENTED WORKFLOW (STAGE-1: detect_pxrd.py)
+-------------------------------------------------------
+
+1. Startup
+   - Load environment from `.env` (`OPENAI_API_KEY`, optional `OPENAI_MODEL`).
+   - Abort if `OPENAI_API_KEY` is missing.
+
+2. CSV initialization
+   - Scan `pdfs/` for all `.pdf` files.
+   - Read existing `pagesWithGraphs.csv` (if present) with columns: `pdf`, `pages`.
+   - Ensure every PDF in `pdfs/` has a row; new PDFs get `pages = "-1"`.
+   - Write the full CSV so it stays in sync with `pdfs/`.
+
+3. Detection loop (per PDF)
+   - For each PDF (sorted by path):
+     a. Open with PyMuPDF (`fitz`).
+     b. For each page:
+        - Render page to PNG (150 DPI).
+        - Encode PNG to base64.
+        - Send image + PXRD prompt to OpenAI Vision.
+        - Parse yes/no and record 1-based page numbers.
+     c. Result is comma-separated pages (e.g. `"3,5"`) or `"-1"`.
+   - After each PDF, update state and rewrite CSV.
+
+4. Export graph pages
+   - For each PDF where `pages != "-1"`:
+     - Parse page numbers and copy those pages to a new PDF.
+     - Save to `graphs/<original_stem>_graph_pages.pdf`.
+
+5. Completion
+   - Print completion message.
+
+
+CURRENT IMPLEMENTED WORKFLOW (STAGE-2: crop_pxrd_graphs.py)
+------------------------------------------------------------
+
+1. Input scan
+   - Scan `graphs/` for all `.pdf` files.
+
+2. Page analysis
+   - For each page:
+     - Render page image (configurable DPI) and send to OpenAI Vision.
+     - Request all PXRD graph bounding boxes as normalized coordinates `[0,1]`.
+     - Optional dual-pass detection merges standard + conservative prompts for higher recall.
+     - Optional consensus pass runs detection multiple times and aggregates stable boxes.
+
+3. Bounding-box sanitation
+   - Clamp coordinates to `[0,1]`.
+   - Drop invalid/degenerate boxes.
+   - Filter too-small or too-large boxes by area ratio.
+   - Deduplicate overlapping boxes (IoU-based).
+   - Sort boxes top-to-bottom, left-to-right.
+
+4. CV boundary refinement (advanced anti-clipping)
+   - Build content mask (dark ink + chroma + edges).
+   - Refine each AI box using:
+     - connected-component coverage around detection,
+     - long-line border snapping (left/right/top/bottom),
+     - asymmetric padding (left side intentionally larger),
+     - anchor guardrails from AI hints (`y_axis_x`, `x_axis_y`, `left_peak_x`),
+     - border-touch expansion loop to avoid clipping,
+     - right/top/bottom blank-margin trimming to reduce over-crop,
+     - center-band right-boundary tightening to suppress right-side over-crop.
+
+5. Multi-panel splitting
+   - If a refined box is tall and likely contains stacked PXRD panels:
+     - detect strong horizontal separators via row-density peaks,
+     - split into separate panel boxes,
+     - lightly re-refine each split box.
+
+6. Crop generation
+   - Convert refined normalized boxes to PDF page coordinates.
+   - Render each crop at high DPI and save PNG.
+
+7. Metadata output
+   - Save sidecar JSON for each crop including:
+     - source PDF and page number
+     - confidence / panel label
+     - AI bbox and final refined bbox
+     - PDF-coordinate rect
+     - crop image path and pixel size
+   - Save `manifest.json` per source PDF with page/crop summary.
+
+8. Optional debug mode
+   - `--skip-vision`: no API calls; outputs one full-page crop per page.
+   - `--save-debug-boxes`: save per-page overlay (AI boxes red, final boxes green).
+
+
+FUNCTIONS (detect_pxrd.py)
+--------------------------
+- `get_pdfs()`
+- `read_csv()`
+- `write_csv(rows)`
+- `ensure_csv_initialized()`
+- `page_to_png_base64(doc, page_no)`
+- `has_pxrd(client, model, image_b64)`
+- `detect_pages_with_pxrd(pdf_path, client, model)`
+- `save_graph_pages_to_pdfs(state)`
+- `main()`
+
+
+FUNCTIONS (crop_pxrd_graphs.py)
+-------------------------------
+- `get_graph_pdfs(input_dir)`
+- `render_page_for_vision(page, dpi)`
+- `request_graph_boxes(client, model, image_b64, ...)`
+- `cluster_consensus_boxes(...)`
+- `aggregate_consensus_cluster(...)`
+- `sanitize_boxes(...)`
+- `box_iou(a, b)` / `_union_boxes(a, b)`
+- `make_content_mask(...)`
+- `component_bbox(...)`
+- `detect_border_lines(...)`
+- `border_touch_expand(...)`
+- `trim_excess_blank(...)`
+- `tighten_right_with_center_band(...)`
+- `split_multi_panel_box(...)`
+- `refine_box_with_cv(...)`
+- `box_to_page_rect(box, page)`
+- `save_crop_png(page, crop_rect, out_path, dpi)`
+- `process_pdf(...)`
+- `main()`
+
+
+DATA FORMATS
+------------
+- `pagesWithGraphs.csv`:
+  - header: `pdf,pages`
+  - `pages`: comma-separated 1-based page numbers or `-1`
+- Graph page PDFs:
+  - `graphs/<stem>_graph_pages.pdf`
+- Graph crop images:
+  - `graph_crops/<pdf_stem>/page_<n>_graph_<k>.png`
+- Graph crop metadata:
+  - `graph_crops/<pdf_stem>/page_<n>_graph_<k>.json`
+- Per-PDF crop manifest:
+  - `graph_crops/<pdf_stem>/manifest.json`
+
+
+DEPENDENCIES
+------------
+- `openai`
+- `python-dotenv`
+- `pymupdf`
+- `numpy`
+- `opencv-python`
+
+
+KEY CONFIGURATION
+-----------------
+- `OPENAI_API_KEY`
+- `OPENAI_MODEL`
+- `PXRD_CROP_VISION_DPI` (default 240)
+- `PXRD_CROP_OUTPUT_DPI` (default 500)
+- `PXRD_CROP_PADDING_NORM` (default 0.010)
+- `PXRD_CROP_MIN_AREA_RATIO` (default 0.008)
+- `PXRD_CROP_MAX_AREA_RATIO` (default 0.98)
+- `PXRD_CROP_MAX_GRAPHS_PER_PAGE` (default 28)
+- `PXRD_CROP_DUAL_PASS` (default 1)
+- `PXRD_CROP_CONSENSUS_PASSES` (default 3)
+- `PXRD_CROP_ENABLE_PANEL_SPLIT` (default 1)
+- `PXRD_CROP_LEFT_PAD_MULT` (default 2.2)
+- `PXRD_CROP_RIGHT_PAD_MULT` (default 1.0)
+- `PXRD_CROP_BORDER_TOUCH_THRESHOLD` (default 0.014)
+
+
+WEB APP WORKFLOW (web_app.py + pxrd_web_pipeline.py)
+----------------------------------------------------
+1. Upload one or more PDF files (default hard limit: 10).
+2. Create run workspace under `.runs/<run_id>/`.
+3. Stage-1 detect PXRD pages per PDF and export `graph_pages` PDFs.
+4. Stage-2 call `crop_pxrd_graphs.process_pdf(...)` for graph cropping.
+5. Stage-3 redigitalize each crop (`digitize_pxrd.py`) to per-graph CSV:
+   - `curve_id,two_theta,intensity_raw,intensity_smooth,intensity_baseline_corrected,x_pixel,y_pixel`
+6. Stage-4 replot PXRD from digitized CSV via Matplotlib.
+7. Expose intermediate artifacts and package all outputs into `artifacts.zip`.
+8. If axis auto-detection fails, UI supports manual x/y min/max override and reruns only that graph.

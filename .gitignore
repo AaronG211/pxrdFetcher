@@ -1,0 +1,21 @@
+.env
+.env.local
+
+# macOS / editor
+.DS_Store
+.idea/
+.vscode/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Runtime artifacts
+.runs/
+graph_crops/
+graphs/
+pdfs/
+pagesWithGraphs.csv
+gemini_api_error.log
+debug_ocr.png

@@ -1,0 +1,298 @@
+PXRD Re-digitalization Tool — Advanced Workflow & Algorithms (v1.0)
+作者: ChatGPT (for Sam Altman) | 目标: 从化学论文(PDF)中的 PXRD 图谱提取可重绘的 (x,y) 数据
+适用: 单谱、多谱堆叠、Rietveld(Observed/Calculated/Difference/Bragg ticks) 等常见风格
+模型: GPT-5.2 作为“语义理解/决策/纠错”组件；像素/几何精度由CV与可验证拟合算法保证
+
+================================================================================
+0) 设计原则（必须遵守）
+================================================================================
+1. “像素级/几何级精度”不要依赖LLM猜点：曲线采样、轴映射必须可验证、可回放（QC）。
+2. 优先走“矢量路径”路线：若PDF中figure是矢量绘制（path/stroke），直接解析曲线与坐标元素。
+3. 栅格仅作为fallback：对扫描图/位图嵌入图，走高DPI渲染 + 轴标定 + 曲线追踪。
+4. 每一步都要产出审计产物：中间mask、bbox、ticks、transform参数、overlay对齐图、QC指标。
+5. 全流程输出结构化JSON/CSV，包含置信度与provenance，方便批处理与回溯。
+
+================================================================================
+1) 系统模块（Pipeline Components）
+================================================================================
+A. Paper Intake / Parsing
+- 输入: PDF（可包含SI）
+- 输出: 文本结构(TEI/XML)、图注(caption)、figure面板(panel)裁剪、矢量/栅格资产
+
+B. Candidate Retrieval（召回 + 判别）
+- 文本召回: caption/正文/方法中关键词（PXRD/XRD/2θ/d-spacing/Rietveld/Cu Kα/Bragg 等）
+- 视觉判别: GPT-5.2 视觉判断候选图是否PXRD及风格(style)、多谱数量估计等（仅做决策，不做点采样）
+
+C. Figure/Panel Extraction
+- 从PDF抽取图像（最好抽原始嵌入图；可抽矢量对象）
+- 多panel分割（a/b/c），每个panel独立数字化
+
+D. Digitization Engine（核心）
+- Route 1: Vector-first (SVG/PDF drawing ops) —— 高精度主路
+- Route 2: Raster fallback (high DPI render + CV) —— 扫描/位图图的备选路
+
+E. QC & Human-in-the-loop
+- 重投影对齐指标(overlay error) + 轴拟合残差，生成confidence
+- 低置信度样本进入人工校正（补2-4个刻度点/轴端点），再自动重跑
+
+================================================================================
+2) 端到端工作流（End-to-End Workflow）
+================================================================================
+
+Step 0 — 输入与资产管理（Asset + Provenance）
+- 为每篇论文建立paper_id；为每个figure/panel建立asset_id
+- 保存:
+  * 原始PDF
+  * 解析文本（caption/methods）
+  * figure原始提取结果（矢量对象/位图）
+  * 每步中间产物（见第6节）
+  * 最终输出数据（JSON + CSV + 重绘图）
+- 每次运行记录版本: code_version, model_version, thresholds, timestamp
+
+Step 1 — 候选PXRD页/图召回（Text-first, Vision-confirm）
+1.1 文本召回（高召回低成本）
+- 扫描 caption/方法/正文，命中关键词则标记figure/page为候选
+- 同时抽取可能的实验参数: radiation, λ, 2θ range, step size, scan rate, temperature等（LLM可做结构化抽取）
+
+1.2 视觉确认（高精度判别）
+- 对候选figure/panel调用 GPT-5.2 Vision，输出:
+  {
+    "is_pxrd": true/false,
+    "style": "single|stacked|rietveld|mixed",
+    "num_traces_est": int,
+    "x_quantity_hint": "two_theta|d_spacing|q|unknown",
+    "y_scale_hint": "linear|log|unknown",
+    "needs_panel_split": true/false,
+    "notes": "可选解释"
+  }
+
+Step 2 — Panel分割与Plot Area定位（先裁准）
+2.1 Panel split（多子图）
+- 基于空白分割、子图标注(a)(b)(c)、版面结构
+- 输出每个panel bbox
+
+2.2 Plot area bbox（坐标轴内部绘图区）
+- 目标: 得到仅包含坐标轴+曲线的区域，排除标题/大段文字
+- 方法（栅格时）:
+  * 边缘检测 + Hough 找长直线（x/y轴或边框）
+  * 规则融合得到轴对与plot bbox
+- 方法（矢量时）:
+  * 解析直线/矩形对象，识别坐标轴/边框作为plot bbox
+
+Step 3 — 路由选择：Vector-first vs Raster-fallback
+3.1 判断是否存在可用矢量信息
+- 若panel来自PDF矢量绘制（可转SVG且保留path/line/text），走Vector-first
+- 否则走Raster-fallback（高DPI渲染）
+
+--------------------------------------------------------------------------------
+Step 4A — Vector-first Digitization（推荐主路）
+--------------------------------------------------------------------------------
+4A.1 将panel转换为SVG或直接解析PDF drawing ops
+- 目标: 获取
+  * 轴线/边框: line segments
+  * 刻度线: short lines
+  * 文本: tick labels、轴标题、legend
+  * 曲线: path (polyline/bezier)
+
+4A.2 轴标定（Axis Calibration）
+- Tick detection: 通过短线段在轴附近的几何分布识别刻度
+- Tick OCR/parse: 直接用PDF文本对象读取（通常比OCR可靠）
+- 拟合映射:
+  * 线性轴: x_data = a*x_pix + b
+  * 对数轴: log10(x_data) = a*x_pix + b
+- 使用RANSAC剔除错误tick（或错配文本），输出拟合残差/内点比例
+
+4A.3 曲线提取（Trace Extraction）
+- 从SVG path中识别曲线路径（排除坐标轴、框线、legend线等）
+- 将path按x方向重采样:
+  * 对bezier进行细分采样（adaptive subdivision）
+  * 得到 (x_pix, y_pix) 序列（单调x优先；若非单调需拆段）
+- 多曲线: 按颜色/层级/路径分组；必要时结合legend文本匹配
+
+4A.4 映射到数据坐标
+- (x_data, y_data) = (f_x(x_pix), f_y(y_pix))
+- 输出raw点列 + (可选)等步长重采样
+
+--------------------------------------------------------------------------------
+Step 4B — Raster-fallback Digitization（扫描/位图图）
+--------------------------------------------------------------------------------
+4B.1 高DPI渲染与预处理
+- 建议渲染: 300–600 DPI（视图像大小与预算）
+- 预处理:
+  * 去噪（轻度双边/中值）
+  * 对比度增强（可选）
+  * 旋转校正（若坐标轴非水平/竖直，估计角度并纠正）
+
+4B.2 Plot element segmentation（输出“语义矩阵”，不是颜色矩阵）
+目标: 将每个像素分类为
+  0 背景, 1轴/边框, 2网格, 3文字, 4..K曲线(或obs/calc/diff)
+实现两种策略（二选一或混合）:
+- 规则+CV:
+  * Hough找轴线/网格线并mask掉
+  * OCR检测文字区域并mask掉
+  * 剩余部分用颜色聚类(Lab/HSV k-means) + 形态学分离曲线
+- 分割模型(更先进):
+  * 训练轻量UNet/SegFormer等，直接输出上述mask（用主动学习累数据）
+
+4B.3 轴标定（Tick + OCR + RANSAC）
+- Tick mark detection:
+  * 在轴线附近做局部搜索，找与轴垂直的短线段
+- Tick label OCR:
+  * OCR引擎专注数字/小数点/负号
+  * GPT-5.2 仅用于“语义纠错建议”（例如 2O->20），但最终由几何一致性裁决
+- 拟合映射:
+  * 线性/对数模型二者候选
+  * 用RANSAC拟合并比较残差，选择最优模型
+- 输出: transform参数 + 残差 + inlier数（供QC）
+
+4B.4 曲线提取（骨架化 + 最优路径，强鲁棒）
+对每条曲线mask执行:
+1) 形态学清理: opening/closing 去孤立噪点、补小孔
+2) skeletonize: 细化为1像素宽骨架
+3) 图最优路径（Dynamic Programming / shortest path）
+   - 将骨架像素视为图节点(8邻域边)
+   - 寻找左->右的最优连续路径（奖励经过骨架；惩罚大跳变/断裂/回头）
+   - 允许小gap用插值桥接（但记录gap_ratio）
+4) 亚像素精修（可选但推荐）
+   - 在每个x附近取局部灰度剖面，拟合中心（抛物/高斯）获得亚像素y
+
+4B.5 多谱/堆叠谱/Rietveld特判
+- 多颜色: 颜色聚类后分别提取
+- 全黑堆叠: 先按连通域重心y聚类成多条谱，再分别提取
+- Rietveld:
+  * Observed: 点列（blob detector）
+  * Calculated: 实线
+  * Difference: 底部偏移曲线
+  * Bragg ticks: x轴附近短竖线阵列
+- 输出每条trace的role与vertical_offset（若检测到）
+
+Step 5 — 数据输出、重采样、单位转换
+5.1 输出两套点列
+- raw: 按提取路径原始采样点
+- uniform: 按指定步长重采样（线性插值/样条；标注为插值结果）
+
+5.2 轴单位与物理转换（可选）
+- 若x为2θ且已知波长λ:
+  d = λ / (2 sin θ) ，θ = (2θ)/2
+  Q = 4π sin θ / λ
+- 如果caption/轴标题暗示 d-spacing 或 Q，优先采用
+
+5.3 建议的输出字段（每panel）
+- x_quantity: two_theta | d_spacing | q
+- x_unit: deg | Å | Å^-1
+- y_quantity: intensity
+- y_unit: a.u. | counts
+- y_scale: linear | log
+- traces: [{trace_id, role, x[], y[], vertical_offset, uncertainty_est, ...}]
+- axis_transform_x/y: {type: affine|log_affine, params, rmse, inliers}
+- qc: {overlay_f1, axis_rmse, gap_ratio, confidence, warnings[]}
+- provenance: {route: vector|raster, versions, timestamp}
+
+================================================================================
+3) GPT-5.2 的使用位置（LLM Responsibilities）
+================================================================================
+LLM做（强项）:
+- 判别: 图是否PXRD、风格分类、trace语义角色（obs/calc/diff）建议
+- 文本抽取: caption/methods中的扫描参数、单位、样品标签
+- OCR纠错建议: 基于刻度序列规律提出修正候选
+- 结构化输出: 严格JSON schema（便于工程稳定）
+
+LLM不做（避免风险）:
+- 直接输出每个采样点(x,y)；不要用LLM“凭图猜数据”
+- 直接决定轴映射的最终数值（必须由RANSAC/几何一致性裁决）
+
+================================================================================
+4) 质量控制（QC）与自动化门控（必备）
+================================================================================
+4.1 重投影误差（最关键）
+- 将提取的 (x,y) 通过axis transform映射回像素，重新渲染曲线overlay
+- 与原曲线mask对比:
+  * IoU / F1（mask层面）
+  * Chamfer/平均距离（曲线中心线层面）
+- 得到 overlay_score
+
+4.2 轴拟合残差
+- tick拟合 RMSE
+- inlier比例、tick数量
+- 单调性检查（tick值必须单调）
+
+4.3 置信度分级
+- confidence >= 0.90: 自动通过
+- 0.75–0.90: 标黄（可用但建议复查）
+- < 0.75: 进入人工校正队列
+
+4.4 人工校正最小交互
+- 允许用户补2–4个点:
+  * x轴两端刻度值 & 像素位置
+  * y轴两端刻度值 & 像素位置
+- 系统重跑轴拟合 + 曲线提取 + QC
+
+================================================================================
+5) 推荐实现顺序（最小可行到高精度迭代）
+================================================================================
+Phase 1（快速跑通）
+1) 可靠的panel/plot area裁剪
+2) Raster-fallback：tick OCR + RANSAC 线性轴
+3) 单条曲线提取（先不处理多谱/Rietveld）
+4) 输出CSV + 简单overlay
+
+Phase 2（精度升级）
+1) Vector-first 分支（SVG/path解析）
+2) skeleton+DP 路径重建 + 亚像素精修
+3) 多曲线/堆叠谱分离策略
+4) QC门控与人工校正UI
+
+Phase 3（规模化与学习）
+1) 主动学习：保存人工修正样本
+2) 训练分割模型替代部分规则
+3) 针对Rietveld完善角色识别与输出
+
+================================================================================
+6) 每个panel建议保存的中间产物（Debug/审计必备）
+================================================================================
+- panel.png / panel.svg（如有）
+- plot_bbox.json（坐标轴/绘图区）
+- axis_lines.png（可视化Hough线）
+- tick_candidates.json + tick_ocr.json
+- axis_transform.json（参数+残差）
+- masks:
+  * mask_axes.png
+  * mask_grid.png
+  * mask_text.png
+  * mask_traces_k.png（每条曲线一个）
+- trace_skeleton.png（每条曲线）
+- trace_path.json（像素路径点列）
+- overlay.png（提取曲线重投影叠加）
+- qc.json（指标与warnings）
+
+================================================================================
+7) 常见失败模式与处理策略（Troubleshooting）
+================================================================================
+- 刻度不可读: 提高DPI；尝试旋转/对比度；允许人工补刻度点
+- 轴被裁掉: 回到plot bbox，扩大裁剪或改panel split策略
+- 线与网格粘连: 加强网格线检测mask；对曲线做细线强化
+- 多谱颜色相近: 先按y位置聚类，再分别提取
+- Rietveld混合: 用点/线/短竖线三类形态分别检测
+
+================================================================================
+8) 最终输出建议（文件组织）
+================================================================================
+paper_id/
+  parsed_text/ (tei.xml, captions.json, methods.json)
+  figures/
+    fig_03/
+      panel_a/
+        assets/ (panel.png, panel.svg)
+        intermediates/ (masks..., ticks..., transforms...)
+        outputs/
+          data.json
+          trace_0.csv
+          trace_1.csv
+          recreate.png
+          overlay.png
+      panel_b/ ...
+  summary.csv（每panel的confidence与状态）
+
+================================================================================
+END
+================================================================================
